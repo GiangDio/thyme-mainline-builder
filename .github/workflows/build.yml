@@ -27,79 +27,35 @@ jobs:
 
       - name: Download static aarch64 busybox
         run: |
-          mkdir -p out/initramfs_src
-          curl -fsSL -o out/busybox-arm64 https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox || true
-          # Use Ubuntu arm64 busybox-static package safely
           mkdir -p out/bb
-          sudo apt-get install -y --no-install-recommends apt-utils
           python3 - << 'PY'
-          import subprocess, urllib.request, re, os
-          url = "http://ports.ubuntu.com/ubuntu-ports/pool/universe/b/busybox/"
-          html = urllib.request.urlopen(url, timeout=30).read().decode("utf-8", "ignore")
-          matches = sorted(set(re.findall(r'busybox-static_[^"]+_arm64\.deb', html)))
-          print("Found:", matches[-5:])
-          deb = matches[-1]
-          urllib.request.urlretrieve(url + deb, "out/busybox-static_arm64.deb")
-          print("Downloaded", deb)
+          import urllib.request, re, tarfile, io, os
+          base = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/aarch64/"
+          html = urllib.request.urlopen(base, timeout=30).read().decode("utf-8", "ignore")
+          matches = sorted(set(re.findall(r'busybox-static-[0-9][^"]+\.apk', html)))
+          assert matches, "No busybox-static apk found"
+          apk_name = matches[-1]
+          print("Downloading", base + apk_name)
+          data = urllib.request.urlopen(base + apk_name, timeout=30).read()
+          with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+              for m in tf.getmembers():
+                  if m.name.endswith("busybox.static") or m.name.endswith("/busybox"):
+                      if m.isfile():
+                          os.makedirs("out/bb/bin", exist_ok=True)
+                          with open("out/bb/bin/busybox", "wb") as f:
+                              f.write(tf.extractfile(m).read())
+                          os.chmod("out/bb/bin/busybox", 0o755)
+                          print("Extracted", m.name, "->", m.size, "bytes")
+                          break
+          assert os.path.isfile("out/bb/bin/busybox") and os.path.getsize("out/bb/bin/busybox") > 100000
           PY
-          dpkg-deb -x out/busybox-static_arm64.deb out/bb
-          BB=$(find out/bb -name busybox -type f | head -n1)
-          echo "Busybox path: $BB"
-          file "$BB"
-
-      - name: Clone yuweiyuan8/linux-xiaomi-thyme-mainline
-        run: |
-          git clone --depth 1 https://github.com/yuweiyuan8/linux-xiaomi-thyme-mainline.git linux
-
-      - name: Configure kernel
-        working-directory: linux
-        run: |
-          export ARCH=arm64
-          export CROSS_COMPILE=aarch64-linux-gnu-
-          make defconfig sm8250.config
-          cat << 'EOF' > .config.thyme_test
-          CONFIG_LOCALVERSION="-thyme-mainline"
-          CONFIG_BLK_DEV_INITRD=y
-          CONFIG_RD_GZIP=y
-          CONFIG_DEVTMPFS=y
-          CONFIG_DEVTMPFS_MOUNT=y
-          CONFIG_TMPFS=y
-          CONFIG_INET=y
-          CONFIG_UNIX=y
-          CONFIG_FRAMEBUFFER_CONSOLE=y
-          CONFIG_VT=y
-          CONFIG_VT_CONSOLE=y
-          CONFIG_DRM_SIMPLEDRM=y
-          CONFIG_FB_SIMPLE=y
-          CONFIG_USB_GADGET=y
-          CONFIG_USB_CONFIGFS=y
-          CONFIG_USB_CONFIGFS_RNDIS=y
-          CONFIG_USB_CONFIGFS_ECM=y
-          CONFIG_USB_CONFIGFS_ACM=y
-          CONFIG_USB_DWC3=y
-          CONFIG_USB_DWC3_QCOM=y
-          CONFIG_EXT4_FS=y
-          CONFIG_F2FS_FS=y
-          CONFIG_SCSI_UFS_QCOM=y
-          CONFIG_BLK_DEV_SD=y
-          EOF
-          ./scripts/kconfig/merge_config.sh -m .config .config.thyme_test
-          make olddefconfig
-
-      - name: Build Image.gz and sm8250-xiaomi-thyme.dtb
-        working-directory: linux
-        run: |
-          export ARCH=arm64
-          export CROSS_COMPILE=aarch64-linux-gnu-
-          make -j$(nproc) Image.gz qcom/sm8250-xiaomi-thyme.dtb
-          ls -lh arch/arm64/boot/Image.gz arch/arm64/boot/dts/qcom/sm8250-xiaomi-thyme.dtb
+          file out/bb/bin/busybox
 
       - name: Build minimal arm64 initramfs
         run: |
           ROOTFS=out/rootfs
           mkdir -p "$ROOTFS"/{bin,sbin,etc,proc,sys,dev,tmp,root,run,usr/bin,usr/sbin,mnt}
-          BB=$(find out/bb -name busybox -type f | head -n1)
-          cp "$BB" "$ROOTFS/bin/busybox"
+          cp out/bb/bin/busybox "$ROOTFS/bin/busybox"
           chmod 0755 "$ROOTFS/bin/busybox"
           for cmd in sh ash ls cat echo mount umount mkdir mknod ln cp mv rm grep sed awk head tail dmesg uname free df ip ifconfig sleep clear reset reboot poweroff telnetd ps kill chmod chown sync id vi; do
             ln -sf busybox "$ROOTFS/bin/$cmd"
@@ -169,6 +125,53 @@ jobs:
           chmod 0755 "$ROOTFS/init"
           (cd "$ROOTFS" && find . -print0 | cpio --null -ov --format=newc | gzip -9 > ../initramfs.cpio.gz)
           ls -lh out/initramfs.cpio.gz
+
+      - name: Clone yuweiyuan8/linux-xiaomi-thyme-mainline
+        run: |
+          git clone --depth 1 https://github.com/yuweiyuan8/linux-xiaomi-thyme-mainline.git linux
+
+      - name: Configure kernel
+        working-directory: linux
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make defconfig sm8250.config
+          cat << 'EOF' > .config.thyme_test
+          CONFIG_LOCALVERSION="-thyme-mainline"
+          CONFIG_BLK_DEV_INITRD=y
+          CONFIG_RD_GZIP=y
+          CONFIG_DEVTMPFS=y
+          CONFIG_DEVTMPFS_MOUNT=y
+          CONFIG_TMPFS=y
+          CONFIG_INET=y
+          CONFIG_UNIX=y
+          CONFIG_FRAMEBUFFER_CONSOLE=y
+          CONFIG_VT=y
+          CONFIG_VT_CONSOLE=y
+          CONFIG_DRM_SIMPLEDRM=y
+          CONFIG_FB_SIMPLE=y
+          CONFIG_USB_GADGET=y
+          CONFIG_USB_CONFIGFS=y
+          CONFIG_USB_CONFIGFS_RNDIS=y
+          CONFIG_USB_CONFIGFS_ECM=y
+          CONFIG_USB_CONFIGFS_ACM=y
+          CONFIG_USB_DWC3=y
+          CONFIG_USB_DWC3_QCOM=y
+          CONFIG_EXT4_FS=y
+          CONFIG_F2FS_FS=y
+          CONFIG_SCSI_UFS_QCOM=y
+          CONFIG_BLK_DEV_SD=y
+          EOF
+          ./scripts/kconfig/merge_config.sh -m .config .config.thyme_test
+          make olddefconfig
+
+      - name: Build Image.gz and sm8250-xiaomi-thyme.dtb
+        working-directory: linux
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make -j$(nproc) Image.gz qcom/sm8250-xiaomi-thyme.dtb
+          ls -lh arch/arm64/boot/Image.gz arch/arm64/boot/dts/qcom/sm8250-xiaomi-thyme.dtb
 
       - name: Pack Android boot image for fastboot boot
         run: |
