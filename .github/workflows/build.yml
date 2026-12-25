@@ -1,0 +1,216 @@
+name: Build thyme mainline test boot image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex gawk git \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            kmod libelf-dev libncurses-dev libssl-dev \
+            lz4 python3 python3-pip rsync u-boot-tools xz-utils zstd \
+            busybox-static qemu-user-static
+          # Install mkbootimg from AOSP tools or python package
+          curl -fsSL https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/mkbootimg.py?format=TEXT | base64 -d > /usr/local/bin/mkbootimg || true
+          sudo mv /usr/local/bin/mkbootimg /usr/bin/mkbootimg 2>/dev/null || true
+          sudo chmod +x /usr/bin/mkbootimg 2>/dev/null || true
+
+      - name: Download static aarch64 busybox
+        run: |
+          mkdir -p out/initramfs_src
+          curl -fsSL -o out/busybox-arm64 https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox || true
+          # Use Ubuntu arm64 busybox-static package safely
+          mkdir -p out/bb
+          sudo apt-get install -y --no-install-recommends apt-utils
+          python3 - << 'PY'
+          import subprocess, urllib.request, re, os
+          url = "http://ports.ubuntu.com/ubuntu-ports/pool/universe/b/busybox/"
+          html = urllib.request.urlopen(url, timeout=30).read().decode("utf-8", "ignore")
+          matches = sorted(set(re.findall(r'busybox-static_[^"]+_arm64\.deb', html)))
+          print("Found:", matches[-5:])
+          deb = matches[-1]
+          urllib.request.urlretrieve(url + deb, "out/busybox-static_arm64.deb")
+          print("Downloaded", deb)
+          PY
+          dpkg-deb -x out/busybox-static_arm64.deb out/bb
+          file out/bb/bin/busybox
+
+      - name: Clone yuweiyuan8/linux-xiaomi-thyme-mainline
+        run: |
+          git clone --depth 1 https://github.com/yuweiyuan8/linux-xiaomi-thyme-mainline.git linux
+
+      - name: Configure kernel
+        working-directory: linux
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make defconfig sm8250.config
+          cat << 'EOF' > .config.thyme_test
+          CONFIG_LOCALVERSION="-thyme-mainline"
+          CONFIG_BLK_DEV_INITRD=y
+          CONFIG_RD_GZIP=y
+          CONFIG_DEVTMPFS=y
+          CONFIG_DEVTMPFS_MOUNT=y
+          CONFIG_TMPFS=y
+          CONFIG_INET=y
+          CONFIG_UNIX=y
+          CONFIG_FRAMEBUFFER_CONSOLE=y
+          CONFIG_VT=y
+          CONFIG_VT_CONSOLE=y
+          CONFIG_DRM_SIMPLEDRM=y
+          CONFIG_FB_SIMPLE=y
+          CONFIG_USB_GADGET=y
+          CONFIG_USB_CONFIGFS=y
+          CONFIG_USB_CONFIGFS_RNDIS=y
+          CONFIG_USB_CONFIGFS_ECM=y
+          CONFIG_USB_CONFIGFS_ACM=y
+          CONFIG_USB_DWC3=y
+          CONFIG_USB_DWC3_QCOM=y
+          CONFIG_EXT4_FS=y
+          CONFIG_F2FS_FS=y
+          CONFIG_SCSI_UFS_QCOM=y
+          CONFIG_BLK_DEV_SD=y
+          EOF
+          ./scripts/kconfig/merge_config.sh -m .config .config.thyme_test
+          make olddefconfig
+
+      - name: Build Image.gz and sm8250-xiaomi-thyme.dtb
+        working-directory: linux
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make -j$(nproc) Image.gz qcom/sm8250-xiaomi-thyme.dtb
+          ls -lh arch/arm64/boot/Image.gz arch/arm64/boot/dts/qcom/sm8250-xiaomi-thyme.dtb
+
+      - name: Build minimal arm64 initramfs
+        run: |
+          ROOTFS=out/rootfs
+          mkdir -p "$ROOTFS"/{bin,sbin,etc,proc,sys,dev,tmp,root,run,usr/bin,usr/sbin,mnt}
+          cp out/bb/bin/busybox "$ROOTFS/bin/busybox"
+          chmod 0755 "$ROOTFS/bin/busybox"
+          for cmd in sh ash ls cat echo mount umount mkdir mknod ln cp mv rm grep sed awk head tail dmesg uname free df ip ifconfig sleep clear reset reboot poweroff telnetd ps kill chmod chown sync id vi; do
+            ln -sf busybox "$ROOTFS/bin/$cmd"
+          done
+          ln -sf /bin/busybox "$ROOTFS/sbin/init"
+          cat << 'EOF' > "$ROOTFS/init"
+          #!/bin/sh
+          export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev
+          mkdir -p /dev/pts /tmp /run
+          mount -t devpts devpts /dev/pts
+
+          # Setup simple framebuffer console message
+          clear >/dev/tty0 2>/dev/null || true
+          {
+            echo "========================================"
+            echo "  XIAOMI MI 10S (thyme) MAINLINE LINUX  "
+            echo "========================================"
+            echo "Kernel: $(uname -a)"
+            echo "RAM: $(grep MemTotal /proc/meminfo)"
+            echo "CPUs: $(grep -c ^processor /proc/cpuinfo)"
+            echo ""
+            echo "Block devices:"
+            ls /dev/sd* 2>/dev/null || echo "  (none yet)"
+            echo ""
+            echo "Setting up USB Gadget (172.16.42.1)..."
+          } > /dev/tty0 2>/dev/null || true
+
+          # Bring up USB gadget ECM/RNDIS via configfs
+          modprobe libcomposite 2>/dev/null || true
+          if [ -d /sys/kernel/config ]; then
+            mount -t configfs none /sys/kernel/config 2>/dev/null || true
+          else
+            mkdir -p /config
+            mount -t configfs none /config 2>/dev/null || true
+          fi
+          GBASE=/sys/kernel/config/usb_gadget/g1
+          [ -d /config/usb_gadget ] && GBASE=/config/usb_gadget/g1
+          if [ -d "$(dirname "$GBASE")" ]; then
+            mkdir -p "$GBASE"
+            echo 0x18d1 > "$GBASE/idVendor"
+            echo 0xd001 > "$GBASE/idProduct"
+            mkdir -p "$GBASE/strings/0x409"
+            echo "thyme-mainline" > "$GBASE/strings/0x409/serialnumber"
+            echo "Xiaomi" > "$GBASE/strings/0x409/manufacturer"
+            echo "Mi 10S Mainline Linux" > "$GBASE/strings/0x409/product"
+            mkdir -p "$GBASE/configs/c.1/strings/0x409"
+            echo "RNDIS" > "$GBASE/configs/c.1/strings/0x409/configuration"
+            mkdir -p "$GBASE/functions/rndis.usb0"
+            ln -sf "$GBASE/functions/rndis.usb0" "$GBASE/configs/c.1/"
+            UDC=$(ls /sys/class/udc | head -n1)
+            if [ -n "$UDC" ]; then
+              echo "$UDC" > "$GBASE/UDC"
+              sleep 1
+              ip addr add 172.16.42.1/24 dev usb0 2>/dev/null || true
+              ip link set usb0 up 2>/dev/null || true
+              telnetd -l /bin/sh -b 172.16.42.1:23 2>/dev/null || true
+              echo "USB Gadget UP on $UDC (172.16.42.1:23)" > /dev/tty0 2>/dev/null || true
+            fi
+          fi
+
+          # Always keep a shell open on tty0
+          exec /bin/sh </dev/tty0 >/dev/tty0 2>&1 || exec /bin/sh
+          EOF
+          chmod 0755 "$ROOTFS/init"
+          (cd "$ROOTFS" && find . -print0 | cpio --null -ov --format=newc | gzip -9 > ../initramfs.cpio.gz)
+          ls -lh out/initramfs.cpio.gz
+
+      - name: Pack Android boot image for fastboot boot
+        run: |
+          mkdir -p dist
+          cp linux/arch/arm64/boot/Image.gz dist/Image.gz
+          cp linux/arch/arm64/boot/dts/qcom/sm8250-xiaomi-thyme.dtb dist/sm8250-xiaomi-thyme.dtb
+          cp linux/.config dist/kernel.config
+          cp out/initramfs.cpio.gz dist/initramfs.cpio.gz
+          cat dist/Image.gz dist/sm8250-xiaomi-thyme.dtb > dist/Image.gz-dtb
+          python3 - << 'PY'
+          import struct, gzip, os
+          # Build a clean Android boot image v0 (universal for fastboot boot on sm8250 abl)
+          PAGE = 4096
+          def pad(b):
+              r = len(b) % PAGE
+              return b + (b'\x00' * (PAGE - r) if r else b'')
+
+          kernel = open("dist/Image.gz-dtb", "rb").read()
+          ramdisk = open("dist/initramfs.cpio.gz", "rb").read()
+          cmdline = b"console=tty0 earlycon=simplefb root=/dev/ram0 rdinit=/init clk_ignore_unused pd_ignore_unused"
+
+          header = struct.pack(
+              "<8sIIIIIIIIII16s512s8I",
+              b"ANDROID!",
+              len(kernel), 0x00008000,   # kernel_size, kernel_addr (offset from base 0)
+              len(ramdisk), 0x01000000,  # ramdisk_size, ramdisk_addr
+              0, 0x00000000,             # second_size, second_addr
+              0x00000100,                # tags_addr
+              PAGE,                      # page_size
+              0,                         # header_version (0)
+              0,                         # os_version
+              b"",                       # name
+              cmdline,                   # cmdline (512)
+              0,0,0,0,0,0,0,0            # id[8]
+          )
+          header_padded = pad(header)
+          out = header_padded + pad(kernel) + pad(ramdisk)
+          open("dist/thyme-mainline-test.img", "wb").write(out)
+          print(f"Packed dist/thyme-mainline-test.img: {len(out)} bytes ({len(out)/1024/1024:.2f} MB)")
+          PY
+          ls -lh dist/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: thyme-mainline-test
+          path: dist/
+          retention-days: 14
