@@ -43,7 +43,9 @@ jobs:
           print("Downloaded", deb)
           PY
           dpkg-deb -x out/busybox-static_arm64.deb out/bb
-          file out/bb/bin/busybox
+          BB=$(find out/bb -name busybox -type f | head -n1)
+          echo "Busybox path: $BB"
+          file "$BB"
 
       - name: Clone yuweiyuan8/linux-xiaomi-thyme-mainline
         run: |
@@ -96,7 +98,8 @@ jobs:
         run: |
           ROOTFS=out/rootfs
           mkdir -p "$ROOTFS"/{bin,sbin,etc,proc,sys,dev,tmp,root,run,usr/bin,usr/sbin,mnt}
-          cp out/bb/bin/busybox "$ROOTFS/bin/busybox"
+          BB=$(find out/bb -name busybox -type f | head -n1)
+          cp "$BB" "$ROOTFS/bin/busybox"
           chmod 0755 "$ROOTFS/bin/busybox"
           for cmd in sh ash ls cat echo mount umount mkdir mknod ln cp mv rm grep sed awk head tail dmesg uname free df ip ifconfig sleep clear reset reboot poweroff telnetd ps kill chmod chown sync id vi; do
             ln -sf busybox "$ROOTFS/bin/$cmd"
