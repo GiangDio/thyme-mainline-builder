@@ -43,9 +43,9 @@ struct j2s_mp_42_02_0a_dsc {
 	u16 brightness;
 };
 
-static bool prefer_90hz;
+static bool prefer_90hz = true;
 module_param(prefer_90hz, bool, 0644);
-MODULE_PARM_DESC(prefer_90hz, "Mark 90 Hz mode as preferred instead of 60 Hz");
+MODULE_PARM_DESC(prefer_90hz, "Mark 90 Hz mode as preferred instead of 60 Hz (default true)");
 
 static bool use_10bpc;
 module_param(use_10bpc, bool, 0444);
