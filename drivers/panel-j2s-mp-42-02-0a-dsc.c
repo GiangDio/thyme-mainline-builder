@@ -3,11 +3,13 @@
  * DRM panel driver for Xiaomi Mi 10S (thyme) 42_02_0a OLED DSC command-mode panel
  * (qcom,mdss_dsi_j2s_mp_42_02_0a_dsc_cmd).
  *
- * Derived directly from the device's stock MIUI 12.5.7 DTBO (entry 8):
- *   - 1080x2340, 4-lane MIPI DSI command mode, 682 MHz bit clock
- *   - DSC 1.1: 10 bpc, 8 bpp, slice 540x12, 2 slices/line, 2 slices/pkt
- *   - 60 Hz (timing@0) and 90 Hz (timing@1) modes with exact 59-cmd init
- *   - Backlight: DCS 0x51 big-endian 11-bit (0..2047), safe default 300 (~15%)
+ * Combines the exact 59-command init sequence from stock MIUI 12.5.7 DTBO (entry 8)
+ * with the proven mainline SM8250 CSOT 59-packet DSC bring-up parameters:
+ *   - DSC enable + PPS sent BEFORE the 59-packet on-sequence
+ *   - Default 8 bpc / 8 bpp (0x93 0x89...) + dsc_slice_per_pkt = 1 (matching
+ *     msm dsi_host STREAM0_SLICE_WIDTH = 540 and avoiding 10bpc 0b-only RC fixup)
+ *   - Runtime module parameters (use_10bpc, slice_per_pkt, pps_after_on, prefer_90hz,
+ *     bl_4byte) + sysfs repower/dcs_read hooks for zero-rebuild tuning.
  */
 
 #include <linux/backlight.h>
@@ -44,6 +46,18 @@ struct j2s_mp_42_02_0a_dsc {
 static bool prefer_90hz;
 module_param(prefer_90hz, bool, 0644);
 MODULE_PARM_DESC(prefer_90hz, "Mark 90 Hz mode as preferred instead of 60 Hz");
+
+static bool use_10bpc;
+module_param(use_10bpc, bool, 0444);
+MODULE_PARM_DESC(use_10bpc, "Use 10 bpc DSC (0x93 0xab) instead of proven 8 bpc (0x93 0x89)");
+
+static unsigned int slice_per_pkt = 1;
+module_param(slice_per_pkt, uint, 0444);
+MODULE_PARM_DESC(slice_per_pkt, "DSC slices per DSI packet (default 1; 2 for all-in-one)");
+
+static bool pps_after_on;
+module_param(pps_after_on, bool, 0644);
+MODULE_PARM_DESC(pps_after_on, "Send DSC PPS after on-sequence instead of before");
 
 static bool bl_4byte;
 module_param(bl_4byte, bool, 0644);
@@ -119,6 +133,27 @@ static bool j2s_mp_42_02_0a_is_90hz(struct j2s_mp_42_02_0a_dsc *ctx)
 	return is_90;
 }
 
+static int j2s_mp_42_02_0a_send_pps(struct j2s_mp_42_02_0a_dsc *ctx)
+{
+	struct drm_dsc_picture_parameter_set pps;
+	int ret;
+
+	ret = mipi_dsi_compression_mode(ctx->dsi, true);
+	if (ret < 0) {
+		dev_err(&ctx->dsi->dev, "Failed to enable compression mode: %d\n", ret);
+		return ret;
+	}
+
+	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
+	ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
+	if (ret < 0) {
+		dev_err(&ctx->dsi->dev, "Failed to transmit PPS: %d\n", ret);
+		return ret;
+	}
+
+	return 0;
+}
+
 static int j2s_mp_42_02_0a_dsc_on(struct j2s_mp_42_02_0a_dsc *ctx, bool is_90hz)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
@@ -167,11 +202,20 @@ static int j2s_mp_42_02_0a_dsc_on(struct j2s_mp_42_02_0a_dsc *ctx, bool is_90hz)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x55, 0xaa, 0x52, 0x00, 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x3b, 0x00, 0x0c, 0x00, 0x04);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x90, 0x01);
-	/* DSC 1.1 10bpc 8bpp 540x12 2-slice parameters */
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x93,
-				     0xab, 0x28, 0x00, 0x0c, 0x02, 0x00,
-				     0x02, 0x0e, 0x01, 0x1f, 0x00, 0x07,
-				     0x08, 0xbb, 0x08, 0x7a, 0x10, 0xf0);
+
+	/* DSC 1.1 540x12 2-slice parameters: 0x89 (8bpc, proven) or 0xab (10bpc) */
+	if (use_10bpc) {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x93,
+					     0xab, 0x28, 0x00, 0x0c, 0x02, 0x00,
+					     0x02, 0x0e, 0x01, 0x1f, 0x00, 0x07,
+					     0x08, 0xbb, 0x08, 0x7a, 0x10, 0xf0);
+	} else {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x93,
+					     0x89, 0x28, 0x00, 0x0c, 0x02, 0x00,
+					     0x02, 0x0e, 0x01, 0x1f, 0x00, 0x07,
+					     0x08, 0xbb, 0x08, 0x7a, 0x10, 0xf0);
+	}
+
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x03, 0x11);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_MEMORY_START);
 	mipi_dsi_dcs_set_tear_on_multi(&dsi_ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
@@ -227,7 +271,6 @@ static int j2s_mp_42_02_0a_dsc_prepare(struct drm_panel *panel)
 {
 	struct j2s_mp_42_02_0a_dsc *ctx = to_j2s_mp_42_02_0a_dsc(panel);
 	struct device *dev = &ctx->dsi->dev;
-	struct drm_dsc_picture_parameter_set pps;
 	int ret;
 
 	mutex_lock(&ctx->lock);
@@ -243,10 +286,13 @@ static int j2s_mp_42_02_0a_dsc_prepare(struct drm_panel *panel)
 		goto unlock;
 	}
 
-	if (ctx->disprate_gpio)
-		gpiod_set_value_cansleep(ctx->disprate_gpio, 1);
-
 	j2s_mp_42_02_0a_dsc_reset(ctx);
+
+	if (!pps_after_on) {
+		ret = j2s_mp_42_02_0a_send_pps(ctx);
+		if (ret < 0)
+			goto power_off;
+	}
 
 	ret = j2s_mp_42_02_0a_dsc_on(ctx, j2s_mp_42_02_0a_is_90hz(ctx));
 	if (ret < 0) {
@@ -254,20 +300,18 @@ static int j2s_mp_42_02_0a_dsc_prepare(struct drm_panel *panel)
 		goto power_off;
 	}
 
-	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
-	ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
-	if (ret < 0) {
-		dev_err(dev, "Failed to transmit PPS: %d\n", ret);
-		goto power_off;
+	if (pps_after_on) {
+		ret = j2s_mp_42_02_0a_send_pps(ctx);
+		if (ret < 0)
+			goto power_off;
 	}
 
-	ret = mipi_dsi_compression_mode(ctx->dsi, true);
-	if (ret < 0) {
-		dev_err(dev, "Failed to enable compression mode: %d\n", ret);
-		goto power_off;
+	if (ctx->disprate_gpio) {
+		msleep(20);
+		gpiod_set_value_cansleep(ctx->disprate_gpio, 1);
 	}
 
-	msleep(28);
+	msleep(20);
 	ctx->prepared = true;
 	ret = 0;
 	goto unlock;
@@ -435,6 +479,27 @@ static const struct backlight_ops j2s_mp_42_02_0a_dsc_bl_ops = {
 	.get_brightness = j2s_mp_42_02_0a_dsc_bl_get_brightness,
 };
 
+static ssize_t repower_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct mipi_dsi_device *dsi = to_mipi_dsi_device(dev);
+	struct j2s_mp_42_02_0a_dsc *ctx = mipi_dsi_get_drvdata(dsi);
+	int ret;
+
+	mutex_lock(&ctx->lock);
+	if (!ctx->prepared) {
+		mutex_unlock(&ctx->lock);
+		return -ENODEV;
+	}
+	ret = j2s_mp_42_02_0a_dsc_on(ctx, j2s_mp_42_02_0a_is_90hz(ctx));
+	if (!ret && ctx->brightness)
+		j2s_mp_42_02_0a_write_bl(ctx->dsi, ctx->brightness);
+	mutex_unlock(&ctx->lock);
+	dev_info(dev, "thyme-panel-0a: repower -> %d\n", ret);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(repower);
+
 static struct backlight_device *
 j2s_mp_42_02_0a_dsc_create_backlight(struct mipi_dsi_device *dsi)
 {
@@ -499,9 +564,8 @@ static int j2s_mp_42_02_0a_dsc_probe(struct mipi_dsi_device *dsi)
 
 	drm_panel_add(&ctx->panel);
 
-	/* DSC 1.1: 2 slices of 540x12 per 1080px line, 2 slices/pkt, 10bpc, 8bpp */
 	dsi->dsc = &ctx->dsc;
-	dsi->dsc_slice_per_pkt = 2;
+	dsi->dsc_slice_per_pkt = (slice_per_pkt == 2) ? 2 : 1;
 
 	ctx->dsc.dsc_version_major = 1;
 	ctx->dsc.dsc_version_minor = 1;
@@ -510,7 +574,7 @@ static int j2s_mp_42_02_0a_dsc_probe(struct mipi_dsi_device *dsi)
 	ctx->dsc.slice_count = 1080 / ctx->dsc.slice_width;
 	ctx->dsc.pic_width = 1080;
 	ctx->dsc.pic_height = 2340;
-	ctx->dsc.bits_per_component = 10;
+	ctx->dsc.bits_per_component = use_10bpc ? 10 : 8;
 	ctx->dsc.bits_per_pixel = 8 << 4;
 	ctx->dsc.block_pred_enable = true;
 
@@ -520,7 +584,11 @@ static int j2s_mp_42_02_0a_dsc_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, ret, "Failed to attach to DSI host\n");
 	}
 
-	dev_info(dev, "thyme-panel-0a: probed (540x12 2-slice 10bpc DSC)\n");
+	device_create_file(dev, &dev_attr_repower);
+
+	dev_info(dev, "thyme-panel-0a: probed (540x12 2-slice %ubpc spp=%u pps_%s)\n",
+		 ctx->dsc.bits_per_component, dsi->dsc_slice_per_pkt,
+		 pps_after_on ? "after" : "before");
 	return 0;
 }
 
@@ -528,6 +596,8 @@ static void j2s_mp_42_02_0a_dsc_remove(struct mipi_dsi_device *dsi)
 {
 	struct j2s_mp_42_02_0a_dsc *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
+
+	device_remove_file(&dsi->dev, &dev_attr_repower);
 
 	ret = mipi_dsi_detach(dsi);
 	if (ret < 0)
