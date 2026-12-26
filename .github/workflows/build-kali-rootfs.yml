@@ -42,7 +42,7 @@ jobs:
           sudo mount -t proc proc rootfs/proc
           sudo mount -t sysfs sysfs rootfs/sys
           sudo cp /etc/resolv.conf rootfs/etc/resolv.conf
-          sed 's/\r$//' scripts/setup_kali_rootfs.sh | sudo tee rootfs/tmp/setup.sh >/dev/null
+          sed 's/\r$//' kali/setup_kali_rootfs.sh | sudo tee rootfs/tmp/setup.sh >/dev/null
           sudo chmod 0755 rootfs/tmp/setup.sh
 
           sudo chroot rootfs /tmp/setup.sh
