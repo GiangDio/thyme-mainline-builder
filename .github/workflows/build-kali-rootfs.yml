@@ -1,0 +1,86 @@
+name: Build Kali ARM64 Phosh USB image for Mi 10S (thyme)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-kali:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Install host image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl e2fsprogs gnupg mmdebstrap parted rsync zstd
+
+      - name: Fetch Kali archive keyring
+        run: |
+          curl -fsSL https://archive.kali.org/archive-key.asc \
+            | gpg --dearmor \
+            | sudo tee /usr/share/keyrings/kali-archive-keyring.gpg >/dev/null
+
+      - name: Bootstrap Kali Rolling arm64 rootfs
+        run: |
+          sudo mkdir -p rootfs
+          sudo mmdebstrap \
+            --arch=arm64 \
+            --variant=minbase \
+            --keyring=/usr/share/keyrings/kali-archive-keyring.gpg \
+            --components="main,contrib,non-free,non-free-firmware" \
+            --include="systemd,systemd-sysv,dbus,udev,sudo,locales,tzdata,ca-certificates,curl,wget,apt-utils,kmod,iproute2,iputils-ping,net-tools,gnupg,kali-archive-keyring" \
+            kali-rolling rootfs http://http.kali.org/kali
+
+      - name: Configure Kali rootfs, Phosh UI, Mesa Adreno 650, and Kali tools
+        run: |
+          sudo mount --bind /dev rootfs/dev
+          sudo mount --bind /dev/pts rootfs/dev/pts
+          sudo mount -t proc proc rootfs/proc
+          sudo mount -t sysfs sysfs rootfs/sys
+          sudo cp /etc/resolv.conf rootfs/etc/resolv.conf
+          sed 's/\r$//' scripts/setup_kali_rootfs.sh | sudo tee rootfs/tmp/setup.sh >/dev/null
+          sudo chmod 0755 rootfs/tmp/setup.sh
+
+          sudo chroot rootfs /tmp/setup.sh
+          sudo rm -f rootfs/tmp/setup.sh
+
+          sudo umount -lf rootfs/dev/pts || true
+          sudo umount -lf rootfs/dev || true
+          sudo umount -lf rootfs/proc || true
+          sudo umount -lf rootfs/sys || true
+
+      - name: Build GPT ext4 disk image and compress with zstd
+        run: |
+          USED_MB=$(sudo du -sm rootfs | awk '{print $1}')
+          IMG_MB=$((USED_MB + 1536))
+          echo "Rootfs used=${USED_MB}MB -> creating ${IMG_MB}MB GPT disk image"
+
+          mkdir -p dist mnt
+          truncate -s "${IMG_MB}M" dist/kali-phosh-thyme-arm64.img
+          parted -s dist/kali-phosh-thyme-arm64.img mklabel gpt
+          parted -s dist/kali-phosh-thyme-arm64.img mkpart kali-rootfs ext4 4MiB 100%
+
+          LOOP=$(sudo losetup --find --partscan --show dist/kali-phosh-thyme-arm64.img)
+          echo "Attached $LOOP"
+          sudo mkfs.ext4 -F -L kali-rootfs "${LOOP}p1"
+          sudo mount "${LOOP}p1" mnt
+          sudo rsync -aHAX --info=stats1 rootfs/ mnt/
+          sync
+          sudo umount mnt
+          sudo e2fsck -fy "${LOOP}p1" || true
+          sudo losetup -d "$LOOP"
+
+          zstd -T0 -12 --rm dist/kali-phosh-thyme-arm64.img -o dist/kali-phosh-thyme-arm64.img.zst
+          sha256sum dist/kali-phosh-thyme-arm64.img.zst > dist/SHA256SUMS.txt
+          ls -lh dist/
+
+      - name: Upload Kali ARM64 Phosh USB image
+        uses: actions/upload-artifact@v4
+        with:
+          name: kali-phosh-thyme-arm64-usb
+          path: dist/
+          retention-days: 7
