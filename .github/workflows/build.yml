@@ -1,4 +1,4 @@
-name: Build thyme mainline test boot image
+name: Build thyme mainline kernel (panel 0a + official #11 config)
 
 on:
   workflow_dispatch:
@@ -11,7 +11,10 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - name: Install build dependencies
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies (prefer gcc-11 matching official #11)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -19,207 +22,64 @@ jobs:
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
             kmod libelf-dev libncurses-dev libssl-dev \
             lz4 python3 rsync u-boot-tools xz-utils zstd
-
-      - name: Download static aarch64 busybox
-        run: |
-          mkdir -p out/bb
-          python3 - << 'PY'
-          import urllib.request, re, tarfile, io, os
-          base = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/aarch64/"
-          html = urllib.request.urlopen(base, timeout=30).read().decode("utf-8", "ignore")
-          matches = sorted(set(re.findall(r'busybox-static-[0-9][^"]+\.apk', html)))
-          assert matches, "No busybox-static apk found"
-          apk_name = matches[-1]
-          print("Downloading", base + apk_name)
-          data = urllib.request.urlopen(base + apk_name, timeout=30).read()
-          with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-              for m in tf.getmembers():
-                  if m.name.endswith("busybox.static") or m.name.endswith("/busybox"):
-                      if m.isfile():
-                          os.makedirs("out/bb/bin", exist_ok=True)
-                          with open("out/bb/bin/busybox", "wb") as f:
-                              f.write(tf.extractfile(m).read())
-                          os.chmod("out/bb/bin/busybox", 0o755)
-                          print("Extracted", m.name, "->", m.size, "bytes")
-                          break
-          assert os.path.isfile("out/bb/bin/busybox") and os.path.getsize("out/bb/bin/busybox") > 100000
-          PY
-          file out/bb/bin/busybox
-
-      - name: Build minimal arm64 initramfs
-        run: |
-          ROOTFS=out/rootfs
-          mkdir -p "$ROOTFS"/{bin,sbin,etc,proc,sys,dev,tmp,root,run,usr/bin,usr/sbin,mnt}
-          cp out/bb/bin/busybox "$ROOTFS/bin/busybox"
-          chmod 0755 "$ROOTFS/bin/busybox"
-          for cmd in sh ash ls cat echo mount umount mkdir mknod ln cp mv rm grep sed awk head tail dmesg uname free df ip ifconfig sleep clear reset reboot poweroff telnetd ps kill chmod chown sync id vi; do
-            ln -sf busybox "$ROOTFS/bin/$cmd"
-          done
-          ln -sf /bin/busybox "$ROOTFS/sbin/init"
-          cat << 'EOF' > "$ROOTFS/init"
-          #!/bin/sh
-          export PATH=/bin:/sbin:/usr/bin:/usr/sbin
-          mount -t proc proc /proc
-          mount -t sysfs sysfs /sys
-          mount -t devtmpfs devtmpfs /dev
-          mkdir -p /dev/pts /tmp /run /sys/fs/pstore
-          mount -t devpts devpts /dev/pts 2>/dev/null || true
-          mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
-
-          clear >/dev/tty0 2>/dev/null || true
-          {
-            echo "========================================"
-            echo "  XIAOMI MI 10S (thyme) MAINLINE LINUX  "
-            echo "========================================"
-            echo "Kernel: $(uname -a)"
-            echo "RAM: $(grep MemTotal /proc/meminfo)"
-            echo "CPUs: $(grep -c ^processor /proc/cpuinfo)"
-            echo ""
-            echo "Block devices:"
-            ls /dev/sd* 2>/dev/null || echo "  (none yet)"
-            echo ""
-            echo "pstore files:"
-            ls -la /sys/fs/pstore/ 2>/dev/null || true
-            echo ""
-            echo "Setting up USB Gadget (172.16.42.1:23)..."
-          } > /dev/tty0 2>/dev/null || true
-
-          # USB Gadget RNDIS
-          if [ -d /sys/kernel/config ]; then
-            mount -t configfs none /sys/kernel/config 2>/dev/null || true
+          if sudo apt-get install -y --no-install-recommends gcc-11-aarch64-linux-gnu; then
+            echo "CC_BIN=aarch64-linux-gnu-gcc-11" >> $GITHUB_ENV
           else
-            mkdir -p /config
-            mount -t configfs none /config 2>/dev/null || true
+            echo "CC_BIN=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
           fi
-          GBASE=/sys/kernel/config/usb_gadget/g1
-          [ -d /config/usb_gadget ] && GBASE=/config/usb_gadget/g1
-          if [ -d "$(dirname "$GBASE")" ]; then
-            mkdir -p "$GBASE"
-            echo 0x18d1 > "$GBASE/idVendor"
-            echo 0xd001 > "$GBASE/idProduct"
-            mkdir -p "$GBASE/strings/0x409"
-            echo "thyme-mainline" > "$GBASE/strings/0x409/serialnumber"
-            echo "Xiaomi" > "$GBASE/strings/0x409/manufacturer"
-            echo "Mi 10S Mainline Linux" > "$GBASE/strings/0x409/product"
-            mkdir -p "$GBASE/configs/c.1/strings/0x409"
-            echo "RNDIS" > "$GBASE/configs/c.1/strings/0x409/configuration"
-            mkdir -p "$GBASE/functions/rndis.usb0"
-            ln -sf "$GBASE/functions/rndis.usb0" "$GBASE/configs/c.1/"
-            UDC=$(ls /sys/class/udc | head -n1)
-            if [ -n "$UDC" ]; then
-              echo "$UDC" > "$GBASE/UDC"
-              sleep 1
-              ip addr add 172.16.42.1/24 dev usb0 2>/dev/null || true
-              ip link set usb0 up 2>/dev/null || true
-              telnetd -l /bin/sh -b 172.16.42.1:23 2>/dev/null || true
-              echo "USB Gadget UP on $UDC (172.16.42.1:23)" > /dev/tty0 2>/dev/null || true
-            fi
-          fi
-
-          exec /bin/sh </dev/tty0 >/dev/tty0 2>&1 || exec /bin/sh
-          EOF
-          chmod 0755 "$ROOTFS/init"
-          (cd "$ROOTFS" && find . -print0 | cpio --null -ov --format=newc | gzip -9 > ../initramfs.cpio.gz)
-          ls -lh out/initramfs.cpio.gz
 
       - name: Clone yuweiyuan8/linux-xiaomi-thyme-mainline
         run: |
           git clone --depth 1 https://github.com/yuweiyuan8/linux-xiaomi-thyme-mainline.git linux
 
-      - name: Configure kernel with author's kernel-build.config + ramoops
+      - name: Install panel-j2s-mp-42-02-0a-dsc driver and patch DTS
+        run: |
+          python3 scripts/apply_panel_0a.py
+
+      - name: Configure kernel from exact official #11 config
         working-directory: linux
         run: |
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
-          cp thyme-camera/config/kernel-build.config .config
-          # Strip any host-specific external paths from author's config
+          cp ../config/official11.config .config
           sed -i 's|^CONFIG_INITRAMFS_SOURCE=.*|CONFIG_INITRAMFS_SOURCE=""|' .config
           sed -i 's|^CONFIG_EXTRA_FIRMWARE=.*|CONFIG_EXTRA_FIRMWARE=""|' .config
           sed -i 's|^CONFIG_EXTRA_FIRMWARE_DIR=.*|CONFIG_EXTRA_FIRMWARE_DIR=""|' .config
           sed -i 's|^CONFIG_SYSTEM_TRUSTED_KEYS=.*|CONFIG_SYSTEM_TRUSTED_KEYS=""|' .config
           sed -i 's|^CONFIG_SYSTEM_REVOCATION_KEYS=.*|CONFIG_SYSTEM_REVOCATION_KEYS=""|' .config
           cat << 'EOF' > .config.override
-          CONFIG_LOCALVERSION="-thyme-v3"
-          CONFIG_BLK_DEV_INITRD=y
-          CONFIG_RD_GZIP=y
-          CONFIG_DEVTMPFS=y
-          CONFIG_DEVTMPFS_MOUNT=y
-          CONFIG_TMPFS=y
-          CONFIG_FRAMEBUFFER_CONSOLE=y
-          CONFIG_VT=y
-          CONFIG_VT_CONSOLE=y
-          CONFIG_DRM_SIMPLEDRM=y
-          CONFIG_FB_SIMPLE=y
-          CONFIG_USB_GADGET=y
-          CONFIG_USB_CONFIGFS=y
-          CONFIG_USB_CONFIGFS_RNDIS=y
-          CONFIG_USB_CONFIGFS_ECM=y
-          CONFIG_USB_DWC3=y
-          CONFIG_USB_DWC3_QCOM=y
-          CONFIG_PSTORE=y
-          CONFIG_PSTORE_RAM=y
-          CONFIG_PSTORE_CONSOLE=y
-          CONFIG_PSTORE_PMSG=y
-          CONFIG_PANIC_TIMEOUT=5
+          CONFIG_LOCALVERSION="-sm8250-0a"
           CONFIG_LOCALVERSION_AUTO=n
+          CONFIG_DRM_PANEL_CSOT_MP42020A=y
+          # CONFIG_DRM_PANEL_CSOT_MP42020B is not set
+          # CONFIG_DRM_PANEL_XIAOMI_THYME_42020B is not set
+          # CONFIG_SHADOW_CALL_STACK is not set
+          CONFIG_PANIC_TIMEOUT=0
           EOF
           ./scripts/kconfig/merge_config.sh -m .config .config.override
-          make olddefconfig
+          make CC="$CC_BIN" olddefconfig
+          grep -E "CONFIG_DRM_PANEL_CSOT|CONFIG_DRM_PANEL_XIAOMI|CONFIG_USB_CONFIGFS_ACM|CONFIG_PANIC_TIMEOUT|CONFIG_BATTERY_PM8150B|CONFIG_BATTERY_QCOM_FG" .config
 
-      - name: Build Image.gz and both thyme DTBs
+      - name: Build Image.gz and sm8250-xiaomi-thyme.dtb
         working-directory: linux
         run: |
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
-          make -j$(nproc) Image.gz qcom/sm8250-xiaomi-thyme.dtb qcom/sm8250-xiaomi-thyme-logdump.dtb
-          ls -lh arch/arm64/boot/Image.gz arch/arm64/boot/dts/qcom/sm8250-xiaomi-thyme*.dtb
+          $CC_BIN --version
+          make -j$(nproc) CC="$CC_BIN" Image.gz qcom/sm8250-xiaomi-thyme.dtb
+          ls -lh arch/arm64/boot/Image.gz arch/arm64/boot/dts/qcom/sm8250-xiaomi-thyme.dtb
 
-      - name: Pack header-v3 Android boot images
+      - name: Collect build artifacts
         run: |
           mkdir -p dist
           cp linux/arch/arm64/boot/Image.gz dist/Image.gz
           cp linux/arch/arm64/boot/dts/qcom/sm8250-xiaomi-thyme.dtb dist/sm8250-xiaomi-thyme.dtb
-          cp linux/arch/arm64/boot/dts/qcom/sm8250-xiaomi-thyme-logdump.dtb dist/sm8250-xiaomi-thyme-logdump.dtb
           cp linux/.config dist/kernel.config
-          cp out/initramfs.cpio.gz dist/initramfs.cpio.gz
-
-          python3 - << 'PY'
-          import struct, os
-          PAGE = 4096
-          def pad(b):
-              r = len(b) % PAGE
-              return b + (b'\x00' * (PAGE - r) if r else b'')
-
-          ramdisk = open("dist/initramfs.cpio.gz", "rb").read()
-          cmdline = b"console=tty0 loglevel=8 clk_ignore_unused pd_ignore_unused fbcon=font:TER16x32 log_buf_len=4M ignore_loglevel root=/dev/ram0 rdinit=/init"
-
-          for dtb_name, out_name in [
-              ("sm8250-xiaomi-thyme.dtb", "thyme-v3-author-cfg.img"),
-              ("sm8250-xiaomi-thyme-logdump.dtb", "thyme-v3-author-logdump.img"),
-          ]:
-              kernel = open("dist/Image.gz", "rb").read() + open(os.path.join("dist", dtb_name), "rb").read()
-              hdr_v3 = struct.pack(
-                  "<8s4I4II1536s",
-                  b"ANDROID!",
-                  len(kernel),
-                  len(ramdisk),
-                  0x16000156,  # match MIUI 12.5.7 boot_a os_version
-                  1580,
-                  0, 0, 0, 0,
-                  3,           # header_version = 3
-                  cmdline,
-              )
-              assert len(hdr_v3) == 1580
-              out = pad(hdr_v3) + pad(kernel) + pad(ramdisk)
-              path = os.path.join("dist", out_name)
-              open(path, "wb").write(out)
-              print(f"Packed {path}: {len(out)} bytes ({len(out)/1024/1024:.2f} MB)")
-          PY
           ls -lh dist/
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: thyme-mainline-v3-author
+          name: thyme-mainline-panel0a
           path: dist/
           retention-days: 14
