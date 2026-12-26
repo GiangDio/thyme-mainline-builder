@@ -18,12 +18,7 @@ jobs:
             bc bison build-essential ccache cpio curl flex gawk git \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
             kmod libelf-dev libncurses-dev libssl-dev \
-            lz4 python3 python3-pip rsync u-boot-tools xz-utils zstd \
-            busybox-static qemu-user-static
-          # Install mkbootimg from AOSP tools or python package
-          curl -fsSL https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/mkbootimg.py?format=TEXT | base64 -d > /usr/local/bin/mkbootimg || true
-          sudo mv /usr/local/bin/mkbootimg /usr/bin/mkbootimg 2>/dev/null || true
-          sudo chmod +x /usr/bin/mkbootimg 2>/dev/null || true
+            lz4 python3 rsync u-boot-tools xz-utils zstd
 
       - name: Download static aarch64 busybox
         run: |
@@ -67,10 +62,10 @@ jobs:
           mount -t proc proc /proc
           mount -t sysfs sysfs /sys
           mount -t devtmpfs devtmpfs /dev
-          mkdir -p /dev/pts /tmp /run
-          mount -t devpts devpts /dev/pts
+          mkdir -p /dev/pts /tmp /run /sys/fs/pstore
+          mount -t devpts devpts /dev/pts 2>/dev/null || true
+          mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
 
-          # Setup simple framebuffer console message
           clear >/dev/tty0 2>/dev/null || true
           {
             echo "========================================"
@@ -83,11 +78,13 @@ jobs:
             echo "Block devices:"
             ls /dev/sd* 2>/dev/null || echo "  (none yet)"
             echo ""
-            echo "Setting up USB Gadget (172.16.42.1)..."
+            echo "pstore files:"
+            ls -la /sys/fs/pstore/ 2>/dev/null || true
+            echo ""
+            echo "Setting up USB Gadget (172.16.42.1:23)..."
           } > /dev/tty0 2>/dev/null || true
 
-          # Bring up USB gadget ECM/RNDIS via configfs
-          modprobe libcomposite 2>/dev/null || true
+          # USB Gadget RNDIS
           if [ -d /sys/kernel/config ]; then
             mount -t configfs none /sys/kernel/config 2>/dev/null || true
           else
@@ -119,7 +116,6 @@ jobs:
             fi
           fi
 
-          # Always keep a shell open on tty0
           exec /bin/sh </dev/tty0 >/dev/tty0 2>&1 || exec /bin/sh
           EOF
           chmod 0755 "$ROOTFS/init"
@@ -130,21 +126,25 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/yuweiyuan8/linux-xiaomi-thyme-mainline.git linux
 
-      - name: Configure kernel
+      - name: Configure kernel with author's kernel-build.config + ramoops
         working-directory: linux
         run: |
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
-          make defconfig sm8250.config
-          cat << 'EOF' > .config.thyme_test
-          CONFIG_LOCALVERSION="-thyme-mainline"
+          cp thyme-camera/config/kernel-build.config .config
+          # Strip any host-specific external paths from author's config
+          sed -i 's|^CONFIG_INITRAMFS_SOURCE=.*|CONFIG_INITRAMFS_SOURCE=""|' .config
+          sed -i 's|^CONFIG_EXTRA_FIRMWARE=.*|CONFIG_EXTRA_FIRMWARE=""|' .config
+          sed -i 's|^CONFIG_EXTRA_FIRMWARE_DIR=.*|CONFIG_EXTRA_FIRMWARE_DIR=""|' .config
+          sed -i 's|^CONFIG_SYSTEM_TRUSTED_KEYS=.*|CONFIG_SYSTEM_TRUSTED_KEYS=""|' .config
+          sed -i 's|^CONFIG_SYSTEM_REVOCATION_KEYS=.*|CONFIG_SYSTEM_REVOCATION_KEYS=""|' .config
+          cat << 'EOF' > .config.override
+          CONFIG_LOCALVERSION="-thyme-v3"
           CONFIG_BLK_DEV_INITRD=y
           CONFIG_RD_GZIP=y
           CONFIG_DEVTMPFS=y
           CONFIG_DEVTMPFS_MOUNT=y
           CONFIG_TMPFS=y
-          CONFIG_INET=y
-          CONFIG_UNIX=y
           CONFIG_FRAMEBUFFER_CONSOLE=y
           CONFIG_VT=y
           CONFIG_VT_CONSOLE=y
@@ -154,69 +154,72 @@ jobs:
           CONFIG_USB_CONFIGFS=y
           CONFIG_USB_CONFIGFS_RNDIS=y
           CONFIG_USB_CONFIGFS_ECM=y
-          CONFIG_USB_CONFIGFS_ACM=y
           CONFIG_USB_DWC3=y
           CONFIG_USB_DWC3_QCOM=y
-          CONFIG_EXT4_FS=y
-          CONFIG_F2FS_FS=y
-          CONFIG_SCSI_UFS_QCOM=y
-          CONFIG_BLK_DEV_SD=y
+          CONFIG_PSTORE=y
+          CONFIG_PSTORE_RAM=y
+          CONFIG_PSTORE_CONSOLE=y
+          CONFIG_PSTORE_PMSG=y
+          CONFIG_PANIC_TIMEOUT=5
+          CONFIG_LOCALVERSION_AUTO=n
           EOF
-          ./scripts/kconfig/merge_config.sh -m .config .config.thyme_test
+          ./scripts/kconfig/merge_config.sh -m .config .config.override
           make olddefconfig
 
-      - name: Build Image.gz and sm8250-xiaomi-thyme.dtb
+      - name: Build Image.gz and both thyme DTBs
         working-directory: linux
         run: |
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
-          make -j$(nproc) Image.gz qcom/sm8250-xiaomi-thyme.dtb
-          ls -lh arch/arm64/boot/Image.gz arch/arm64/boot/dts/qcom/sm8250-xiaomi-thyme.dtb
+          make -j$(nproc) Image.gz qcom/sm8250-xiaomi-thyme.dtb qcom/sm8250-xiaomi-thyme-logdump.dtb
+          ls -lh arch/arm64/boot/Image.gz arch/arm64/boot/dts/qcom/sm8250-xiaomi-thyme*.dtb
 
-      - name: Pack Android boot image for fastboot boot
+      - name: Pack header-v3 Android boot images
         run: |
           mkdir -p dist
           cp linux/arch/arm64/boot/Image.gz dist/Image.gz
           cp linux/arch/arm64/boot/dts/qcom/sm8250-xiaomi-thyme.dtb dist/sm8250-xiaomi-thyme.dtb
+          cp linux/arch/arm64/boot/dts/qcom/sm8250-xiaomi-thyme-logdump.dtb dist/sm8250-xiaomi-thyme-logdump.dtb
           cp linux/.config dist/kernel.config
           cp out/initramfs.cpio.gz dist/initramfs.cpio.gz
-          cat dist/Image.gz dist/sm8250-xiaomi-thyme.dtb > dist/Image.gz-dtb
+
           python3 - << 'PY'
-          import struct, gzip, os
-          # Build a clean Android boot image v0 (universal for fastboot boot on sm8250 abl)
+          import struct, os
           PAGE = 4096
           def pad(b):
               r = len(b) % PAGE
               return b + (b'\x00' * (PAGE - r) if r else b'')
 
-          kernel = open("dist/Image.gz-dtb", "rb").read()
           ramdisk = open("dist/initramfs.cpio.gz", "rb").read()
-          cmdline = b"console=tty0 earlycon=simplefb root=/dev/ram0 rdinit=/init clk_ignore_unused pd_ignore_unused"
+          cmdline = b"console=tty0 loglevel=8 clk_ignore_unused pd_ignore_unused fbcon=font:TER16x32 log_buf_len=4M ignore_loglevel root=/dev/ram0 rdinit=/init"
 
-          header = struct.pack(
-              "<8sIIIIIIIIII16s512s8I",
-              b"ANDROID!",
-              len(kernel), 0x00008000,   # kernel_size, kernel_addr (offset from base 0)
-              len(ramdisk), 0x01000000,  # ramdisk_size, ramdisk_addr
-              0, 0x00000000,             # second_size, second_addr
-              0x00000100,                # tags_addr
-              PAGE,                      # page_size
-              0,                         # header_version (0)
-              0,                         # os_version
-              b"",                       # name
-              cmdline,                   # cmdline (512)
-              0,0,0,0,0,0,0,0            # id[8]
-          )
-          header_padded = pad(header)
-          out = header_padded + pad(kernel) + pad(ramdisk)
-          open("dist/thyme-mainline-test.img", "wb").write(out)
-          print(f"Packed dist/thyme-mainline-test.img: {len(out)} bytes ({len(out)/1024/1024:.2f} MB)")
+          for dtb_name, out_name in [
+              ("sm8250-xiaomi-thyme.dtb", "thyme-v3-author-cfg.img"),
+              ("sm8250-xiaomi-thyme-logdump.dtb", "thyme-v3-author-logdump.img"),
+          ]:
+              kernel = open("dist/Image.gz", "rb").read() + open(os.path.join("dist", dtb_name), "rb").read()
+              hdr_v3 = struct.pack(
+                  "<8s4I4II1536s",
+                  b"ANDROID!",
+                  len(kernel),
+                  len(ramdisk),
+                  0x16000156,  # match MIUI 12.5.7 boot_a os_version
+                  1580,
+                  0, 0, 0, 0,
+                  3,           # header_version = 3
+                  cmdline,
+              )
+              assert len(hdr_v3) == 1580
+              out = pad(hdr_v3) + pad(kernel) + pad(ramdisk)
+              path = os.path.join("dist", out_name)
+              open(path, "wb").write(out)
+              print(f"Packed {path}: {len(out)} bytes ({len(out)/1024/1024:.2f} MB)")
           PY
           ls -lh dist/
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: thyme-mainline-test
+          name: thyme-mainline-v3-author
           path: dist/
           retention-days: 14
